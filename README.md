@@ -106,7 +106,7 @@ PASS  a dropped feature class in a geodatabase that is there is MISSING, one the
 PASS  datasets of one geodatabase with two verdicts are two plan rows  <-- pinned defect
 ...
 --------------------------------------------------------------------
-365 assertions, 0 failed
+371 assertions, 0 failed
 ```
 
 ## Requirements
@@ -134,6 +134,7 @@ Scan a tree, grep it for the server you are retiring, then export the result.
 python cimscan.py \\fileserver\projects
 python cimscan.py \\fileserver\projects --filter sde:sqlserver:dbhost1
 python cimscan.py \\fileserver\projects --json > sources.json
+python cimscan.py project.aprx --contents
 python cimscan.py --diff before.lyrx after.lyrx
 ```
 
@@ -142,6 +143,7 @@ python cimscan.py --diff before.lyrx after.lyrx
 | `root` | none | Folder to walk, or one document. Required unless `--diff` or `--self-test`. An `.sde` is named and refused, see below. |
 | `--filter` | none | Report only sources whose workspace, path, dataset, layer, map or connection type contains this text, or whose split finding does. A split finding names the feature dataset, so a filter for the old server still shows the layer that kept its name. |
 | `--json` | off | Emit the scan as JSON instead of the text report. |
+| `--contents` | off | Also list the maps, layers, tables, definition queries, SQL and layout text. See [What is in a project](#what-is-in-a-project). |
 | `--diff BEFORE AFTER` | none | Compare two layer documents semantically instead of scanning a tree. Takes no folder. |
 | `--check-network` | off | Stat paths on UNC network shares. |
 | `--apply` | off | The same authorisation as `--check-network`. Nothing is ever written. The name follows the write gate of the other tools in this portfolio, and here it gates one network stat because the tool has no write to gate. |
@@ -282,6 +284,36 @@ workspaces: 2 source(s) across 1 workspace(s)
 A plan row names the resolved path as well as the workspace string. Two projects both saying
 `DATABASE=..\commondata\parcels.gdb` mean two different folders, so they stay two rows. Keying the
 row on the text alone let a geodatabase that was gone hide behind a row reading `present`.
+
+## What is in a project
+
+`--contents` adds one row for each thing you would open Pro to look for:
+
+```
+   layout      Sheet
+   text        Sheet > Grp > Credit: Drawn by Example
+   text        Sheet > Note  [hidden]: Hidden note
+   map         Map
+   layer       Map > Hidden group  [hidden]
+   layer       Map > Hidden group > InGroup  [hidden by a group]
+   layer       Map > Off  [hidden]
+   layer       Map > Shown
+   query       Map > Shown: S = 'x'
+   saved query Map > Shown > Q2: S = 'y'
+```
+
+`query` is the definition query in use, and `saved query` is one that is stored and not in use. `sql`
+is the statement of a query layer. A layer that is on inside a group that is off is
+`hidden by a group`. The rows above come from an `.aprx` that ArcGIS Pro saved for this test.
+
+With `--filter`, only the rows that hold the text are shown, and a document with such a row is shown
+too. `--json` carries the rows as `contents`. Queries and text pass through the same redaction as a
+connection string. It errs toward hiding, so a query on a field with `KEY` or `PASS` in its name can
+lose its value.
+
+These are not listed: the sublayers of a map service or of a subtype group layer, text in a map's
+graphics layer or annotation, text of a legend or table frame, and a layer that its scale range
+hides. A row says what the document stores and changes no exit code.
 
 ## A geodatabase that lost a feature class
 
@@ -835,10 +867,10 @@ Two format facts cost more time than anything else here, and both are pinned by 
 - `--diff` reports no change for a password change alone, because a stored password is redacted
   before the two sides are compared.
 - Python 3.9 is the stated floor. The self-test ran green on 3.9.25, 3.10.20, 3.12.10 and 3.13.2 on
-  Windows, each at 365 assertions. The workflow in `.github/workflows/ci.yml` runs it on Windows and
+  Windows, each at 371 assertions. The workflow in `.github/workflows/ci.yml` runs it on Windows and
   Ubuntu for every push. An earlier version, at 361 assertions, also passed on the stock `arcgispro-py3` environment of
   ArcGIS Pro (Python 3.13.7) and on two conda clones of it, with and without `PYTHONNOUSERSITE=1`.
-- Branch coverage on Windows is 99 percent of 1630 statements and 382 branches. The two missed lines
+- Branch coverage on Windows is 99 percent of 1710 statements and 412 branches. The two missed lines
   are the POSIX branch described next. Coverage on Linux was not measured again for this version.
   `_deny_read`, the self-test helper that makes a folder unlistable, has an `icacls` branch for
   Windows and a `chmod` branch for POSIX. Windows never runs the `chmod` lines and Linux

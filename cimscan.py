@@ -155,11 +155,12 @@ class Source(object):
 class Document(object):
     """The result for one file on disk, including why it could not be read."""
 
-    def __init__(self, path, status, sources, notes):
+    def __init__(self, path, status, sources, notes, contents=()):
         self.path = path
         self.status = status
         self.sources = sources
         self.notes = notes
+        self.contents = contents
 
     def to_dict(self):
         return {
@@ -893,7 +894,65 @@ def document_parts(root):
     return (parts, roots or sorted(parts))
 
 
-def walk_layers(parts, roots, visited=None, dangling=None):
+def text_elements(elements, path, hidden):
+    """Yield a content row for each text and map frame of a layout."""
+    for element in as_list(elements):
+        if not isinstance(element, dict):
+            continue
+        name = "%s > %s" % (path, element.get("name") or "(unnamed)")
+        why = hidden or hidden_reason(element, "visible")
+        graphic = element.get("graphic")
+        if isinstance(graphic, dict) and isinstance(graphic.get("text"), str):
+            yield content_row("text", name, why, graphic["text"])
+        elif element.get("type") == "CIMMapFrame":
+            yield content_row("map frame", name, why)
+        for row in text_elements(element.get("elements"), name, why):
+            yield row
+
+
+def hidden_reason(node, key):
+    """"hidden" when the flag is off. Pro writes false; XML gives a string. A
+    node without the flag, such as a standalone table, is not called hidden."""
+    return "hidden" if "%s" % node.get(key) in ("False", "false") else ""
+
+
+def content_row(kind, path, hidden="", text=""):
+    """One --contents row. A query or a text can hold a connection string, so
+    it is masked here, and a line break in it becomes a space."""
+    return {"kind": kind, "path": path, "hidden": hidden,
+            "text": redact(" ".join(text.split()))}
+
+
+def describe_node(node, path, hidden):
+    """The --contents rows of one map, layout, layer or table, not its
+    children: the queries in use, the saved ones, and a query layer's SQL."""
+    cim_type = str(node.get("type", ""))
+    kind = {"CIMMap": "map", "CIMLayout": "layout",
+            "CIMStandaloneTable": "table"}.get(cim_type)
+    if not kind and not cim_type.endswith("Layer"):
+        return []
+    rows = [content_row(kind or "layer", path, hidden)]
+    if kind == "layout":
+        return rows + list(text_elements(node.get("elements"), path, hidden))
+    table = node.get("featuretable")
+    table = table if isinstance(table, dict) else node
+    query = table.get("definitionexpression")
+    active = table.get("definitionexpressionname")
+    if isinstance(query, str) and query:
+        rows.append(content_row("query", path, hidden, query))
+    for choice in as_list(table.get("definitionfilterchoices")):
+        if isinstance(choice, dict) and choice.get("name") != active \
+                and isinstance(choice.get("definitionexpression"), str):
+            rows.append(content_row(
+                "saved query", "%s > %s" % (path, choice.get("name")), hidden,
+                choice["definitionexpression"]))
+    for leaf in leaf_connections(find_connection(node)):
+        if isinstance(leaf, dict) and isinstance(leaf.get("sqlquery"), str):
+            rows.append(content_row("sql", path, hidden, leaf["sqlquery"]))
+    return rows
+
+
+def walk_layers(parts, roots, visited=None, dangling=None, contents=None):
     """Return (container, name, node) for every layer reachable from the roots.
 
     Recursion is what finds a layer buried three group layers deep. Both
@@ -908,12 +967,14 @@ def walk_layers(parts, roots, visited=None, dangling=None):
     A reference that names no part is appended to the optional dangling list. A
     damaged project drops those layers, and dropping them without a word reads
     as a project with nothing to report.
+
+    The optional contents list collects the --contents rows on the same walk.
     """
     found = []
     if visited is None:
         visited = set()
 
-    def visit(reference, container, depth):
+    def visit(reference, container, depth, path="", hidden=""):
         if depth > MAX_NESTING_DEPTH:
             return
         node = reference
@@ -933,13 +994,18 @@ def walk_layers(parts, roots, visited=None, dangling=None):
         name = node.get("name") or "(unnamed)"
         if not isinstance(name, str):
             name = "(unnamed)"
+        path = "%s > %s" % (path, name) if path else name
+        if contents is not None:
+            own = hidden_reason(node, "visibility")
+            contents.extend(describe_node(node, path, own or hidden))
+            hidden = "hidden by a group" if own or hidden else ""
         if cim_type in ("CIMMap", "CIMLayout"):
             container = name
         else:
             found.append((container, name, node))
         for key in ("layers", "standalonetables"):
             for child in as_list(node.get(key)):
-                visit(child, container, depth + 1)
+                visit(child, container, depth + 1, path, hidden)
 
     for root in roots:
         visit(root, "", 0)
@@ -948,7 +1014,7 @@ def walk_layers(parts, roots, visited=None, dangling=None):
 
 def collect_sources(document, parts, roots, home, check_network,
                     exists=path_exists, catalog=read_catalog, dangling=None,
-                    listing=read_folder):
+                    listing=read_folder, contents=None):
     """Turn a parsed document into its Source records.
 
     Maps are walked first so every layer is attributed to the map that holds it,
@@ -966,13 +1032,14 @@ def collect_sources(document, parts, roots, home, check_network,
                  if isinstance(parts[n], dict)
                  and str(parts[n].get("type", "")) in ("CIMMap", "CIMLayout")]
     layers, visited = walk_layers(parts, map_roots + list(roots),
-                                  dangling=dangling)
+                                  dangling=dangling, contents=contents)
 
     leftovers = [n for n in sorted(parts) if n not in visited]
     if leftovers:
         # The same visited set, or a layer that a map and an unreferenced group
         # part both reference comes back twice and inflates every count below.
-        extra, _visited = walk_layers(parts, leftovers, visited, dangling)
+        extra, _visited = walk_layers(parts, leftovers, visited, dangling,
+                                      contents)
         layers.extend(extra)
 
     for container, name, node in layers:
@@ -1187,16 +1254,24 @@ def scan_document(path, check_network=False, exists=path_exists):
             notes.append("no part is a CIM document")
         parts, roots = parsed, sorted(parsed)
 
-    dangling = []
+    dangling, contents = [], []
     sources = collect_sources(path, parts, roots, home, check_network, exists,
-                              dangling=dangling)
+                              dangling=dangling, contents=contents)
     for reference in sorted(set(dangling)):
         notes.append("a layer reference names no part of the document: %s"
                      % reference)
 
     # A document with an unparsed part is UNSUPPORTED even when some layers were
     # read, because the sources reported are a floor and not the whole truth.
-    return Document(path, UNSUPPORTED if notes else OK, sources, notes)
+    return Document(path, UNSUPPORTED if notes else OK, sources, notes,
+                    contents)
+
+
+def shown_contents(document, text):
+    """The --contents rows that --filter keeps."""
+    needle = (text or "").lower()
+    return [row for row in document.contents
+            if needle in " ".join(row.values()).lower()]
 
 
 def find_documents(root, unreadable=None):
@@ -1223,7 +1298,7 @@ def find_documents(root, unreadable=None):
 
 # ------------------------------------------------------------------- reporting
 
-def report_lines(documents, text_filter=None, unreadable=()):
+def report_lines(documents, text_filter=None, unreadable=(), contents=False):
     """Render the scan as the lines the CLI prints."""
     lines = []
     total, missing, unknown, unsupported, split_total = 0, 0, 0, 0, 0
@@ -1233,9 +1308,10 @@ def report_lines(documents, text_filter=None, unreadable=()):
     for document in documents:
         shown = [s for s in document.sources if matches_filter(s, text_filter)]
         everything.extend(shown)
+        rows = shown_contents(document, text_filter) if contents else []
         if document.status == UNSUPPORTED:
             unsupported += 1
-        elif not shown and text_filter:
+        elif not shown and not rows and text_filter:
             # A filtered-out document stays quiet. An UNSUPPORTED one never
             # does: you cannot grep a document that nobody could read.
             continue
@@ -1260,6 +1336,11 @@ def report_lines(documents, text_filter=None, unreadable=()):
                 lines.append("   ! split workspace: %s" % finding)
         if not shown:
             lines.append("   (no data sources read)")
+        for row in rows:
+            lines.append("   %-11s %s%s%s" % (
+                row["kind"], row["path"],
+                "  [%s]" % row["hidden"] if row["hidden"] else "",
+                ": " + row["text"] if row["text"] else ""))
         lines.append("")
 
     groups = group_by_workspace(everything)
@@ -1305,7 +1386,8 @@ def unverified_sources(documents, text_filter=None, states=(UNKNOWN,)):
                if matches_filter(s, text_filter) and s.state in states)
 
 
-def json_report(documents, text_filter=None, root=None, unreadable=()):
+def json_report(documents, text_filter=None, root=None, unreadable=(),
+                contents=False):
     """The --json payload, filtered the way the text report is.
 
     --filter reached the workspace summary but not the document list, so the
@@ -1319,6 +1401,8 @@ def json_report(documents, text_filter=None, root=None, unreadable=()):
         entry = document.to_dict()
         entry["sources"] = [s.to_dict() for s in document.sources
                             if matches_filter(s, text_filter)]
+        if contents:
+            entry["contents"] = shown_contents(document, text_filter)
         payload.append(entry)
     return {"root": root,
             "documents": payload,
@@ -2319,6 +2403,109 @@ def self_test():
         check(code == 0,
               "a layer name the console codepage cannot encode does not kill "
               "the scan  <-- pinned defect")
+
+        # ---- --contents
+        def listed_layer(name, table=None, **more):
+            return dict({"type": "CIMFeatureLayer", "name": name,
+                         "visibility": True, "featureTable": table or {}},
+                        **more)
+
+        def saved(name, where):
+            return {"type": "CIMDefinitionFilter", "name": name,
+                    "definitionExpression": where}
+
+        def text(name, words, **more):
+            return dict({"type": "CIMGraphicElement", "name": name,
+                         "visible": True, "graphic": {
+                             "type": "CIMTextGraphic", "text": words}}, **more)
+        sheets = os.path.join(workdir, "sheets")
+        os.makedirs(sheets)
+        board = os.path.join(sheets, "Contents.pagx")
+        with open(board, "w") as handle:
+            json.dump({
+                "type": "CIMLayoutDocument",
+                "layoutDefinition": {
+                    "type": "CIMLayout", "name": "Sheet",
+                    "uRI": "CIMPATH=layout/a.json", "elements": [
+                        text("Title", "Flood zones\n2019 edition"),
+                        {"type": "CIMGroupElement", "name": "Box",
+                         "visible": False,
+                         "elements": [text("Note", "PASSWORD=hunter2")]},
+                        {"type": "CIMMapFrame", "visible": True}, "junk"]},
+                "mapDefinitions": [{
+                    "type": "CIMMap", "name": "Main",
+                    "uRI": "CIMPATH=map/a.json",
+                    "layers": ["CIMPATH=map/g.json", "CIMPATH=map/q.json"],
+                    "standaloneTables": ["CIMPATH=map/t.json"]}],
+                "layerDefinitions": [
+                    {"type": "CIMGroupLayer", "name": "Old",
+                     "uRI": "CIMPATH=map/g.json", "visibility": False,
+                     "layers": ["CIMPATH=map/r.json"]},
+                    listed_layer("Roads", {
+                        "definitionExpression": "CLASS = 1",
+                        "definitionExpressionName": "Main roads",
+                        "definitionFilterChoices": [
+                            saved("Main roads", "CLASS = 1"),
+                            saved("Lanes", "CLASS = 9"), "junk"]},
+                                 uRI="CIMPATH=map/r.json"),
+                    listed_layer("Permits", {"dataConnection": {
+                        "type": "CIMSqlQueryDataConnection",
+                        "workspaceConnectionString": FIXTURE_SDE,
+                        "sqlQuery": "select * from permits"}},
+                                 uRI="CIMPATH=map/q.json")],
+                "standaloneTableDefinitions": [
+                    {"type": "CIMStandaloneTable", "name": "Owners",
+                     "uRI": "CIMPATH=map/t.json",
+                     "definitionExpression": "ACTIVE = 'Y'"}]}, handle)
+        rows = [(r["kind"], r["path"], r["hidden"], r["text"])
+                for r in scan_document(board).contents]
+        by_group = "hidden by a group"
+        check(rows == [
+            ("layout", "Sheet", "", ""),
+            ("text", "Sheet > Title", "", "Flood zones 2019 edition"),
+            ("text", "Sheet > Box > Note", "hidden",
+             "PASSWORD=" + REDACTION),
+            ("map frame", "Sheet > (unnamed)", "", ""),
+            ("map", "Main", "", ""),
+            ("layer", "Main > Old", "hidden", ""),
+            ("layer", "Main > Old > Roads", by_group, ""),
+            ("query", "Main > Old > Roads", by_group, "CLASS = 1"),
+            ("saved query", "Main > Old > Roads > Lanes", by_group,
+             "CLASS = 9"),
+            ("layer", "Main > Permits", "", ""),
+            ("sql", "Main > Permits", "", "select * from permits"),
+            ("table", "Main > Owners", "", ""),
+            ("query", "Main > Owners", "", "ACTIVE = 'Y'")],
+              "contents: every map, layer, query, SQL and layout text is "
+              "listed, a layer in a hidden group is not called shown, and a "
+              "password is masked  <-- pinned defect")
+        check(content_row("layer", "x", hidden_reason(
+            {"visibility": "false"}, "visibility"))["hidden"] == "hidden"
+              and hidden_reason({}, "visibility") == "",
+              "contents: an XML part's false is hidden, and no flag is not")
+
+        def printed(*argv):
+            keep, sys.stdout = sys.stdout, io.StringIO()
+            try:
+                return main([board] + list(argv)), sys.stdout.getvalue()
+            finally:
+                sys.stdout = keep
+        code, shown = printed("--contents")
+        check(code == 3 and "   saved query Main > Old > Roads > Lanes  "
+              "[hidden by a group]: CLASS = 9\n" in shown
+              and "hunter2" not in shown,
+              "--contents prints the rows under the document")
+        check("CLASS" not in printed()[1] and
+              "contents" not in json.loads(printed("--json")[1])[
+                  "documents"][0],
+              "without --contents neither report changes")
+        code, shown = printed("--contents", "--filter", "class = 9")
+        check(code == 0 and "Lanes" in shown and "Permits" not in shown,
+              "--filter finds a document by a saved query  <-- pinned defect")
+        got = json.loads(printed("--contents", "--json", "--filter",
+                                 "flood")[1])["documents"][0]["contents"]
+        check([r["path"] for r in got] == ["Sheet > Title"],
+              "--json carries the filtered rows")
 
         # ---- the .lyrx path end to end, and the semantic diff
         lyrx = os.path.join(home, "Events.lyrx")
@@ -3544,6 +3731,9 @@ def _parse(argv):
                              "this text, or whose split finding does")
     parser.add_argument("--json", action="store_true",
                         help="emit the scan as JSON instead of the text report")
+    parser.add_argument("--contents", action="store_true",
+                        help="also list the maps, layers, hidden layers, "
+                             "definition queries, SQL and layout text")
     parser.add_argument("--diff", nargs=2, metavar=("BEFORE", "AFTER"),
                         default=None,
                         help="compare two layer documents semantically instead "
@@ -3661,9 +3851,10 @@ def main(argv=None):
 
     if args.json:
         print(json.dumps(json_report(documents, args.filter, args.root,
-                                     unreadable), indent=2))
+                                     unreadable, args.contents), indent=2))
     else:
-        for line in report_lines(documents, args.filter, unreadable):
+        for line in report_lines(documents, args.filter, unreadable,
+                                 args.contents):
             print(line)
 
     # An unreadable document is the failure this tool exists to surface, so it
