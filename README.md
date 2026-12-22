@@ -106,7 +106,7 @@ PASS  a dropped feature class in a geodatabase that is there is MISSING, one the
 PASS  datasets of one geodatabase with two verdicts are two plan rows  <-- pinned defect
 ...
 --------------------------------------------------------------------
-363 assertions, 0 failed
+365 assertions, 0 failed
 ```
 
 ## Requirements
@@ -532,6 +532,14 @@ only holds if nothing was opened. A directory walk still ignores `.sde` files, a
 appears only when you name the file yourself, so a folder that holds only `.sde` files prints
 `no .aprx, .lyrx, .mapx or .pagx documents under <dir>` and exits 0. Use stalehost for those.
 
+## Packages
+
+A map, project or layer package (`.mpkx`, `.ppkx`, `.lpkx`) or a service definition (`.sd`) can hold
+any number of documents. cimscan does not open one. A folder walk lists each package as
+`UNSUPPORTED`, with a note that its data sources are not in the report, and the run exits 1. Earlier
+versions walked past packages, so a folder of nothing else exited 0. Extract a package, then scan
+the extracted folder. The self-test uses empty files with these extensions, not real packages.
+
 ## The .lyrx diff
 
 A `.lyrx` is a whole JSON document for one layer, and a real one runs to hundreds of lines. Saving
@@ -762,8 +770,8 @@ Two format facts cost more time than anything else here, and both are pinned by 
   `.sde` note appears only when the file is named on the command line. `Prod.sde` with a trailing
   space or dot is not recognised, and a directory whose own name ends in `.sde` is walked as a
   folder and gets no note. With `--diff`, the note is printed for the first `.sde` argument only.
-- Only `.aprx`, `.lyrx`, `.mapx` and `.pagx` are walked. A tree of ArcMap `.mxd` or `.lyr` files, or
-  `.aptx` templates, prints `no ... documents under <dir>` and exits 0.
+- Only `.aprx`, `.lyrx`, `.mapx` and `.pagx` are scanned, and only the four package types above are
+  reported as not opened. A tree of ArcMap `.mxd`, `.lyr` or `.mpk` files, or `.aptx` templates, prints `no ... documents under <dir>` and exits 0.
 - Piping a long report to a program that closes early, such as `head`, can raise `BrokenPipeError`
   with a traceback and exit 1. A short report fits the pipe buffer and does not.
 - An unexpected internal error exits 1 with a traceback, the same code as an `UNSUPPORTED`
@@ -827,17 +835,14 @@ Two format facts cost more time than anything else here, and both are pinned by 
 - `--diff` reports no change for a password change alone, because a stored password is redacted
   before the two sides are compared.
 - Python 3.9 is the stated floor. The self-test ran green on 3.9.25, 3.10.20, 3.12.10 and 3.13.2 on
-  Windows and on 3.9.25, 3.10.21, 3.11.16, 3.12.3 and 3.13.15 on Linux, each at 361 assertions,
-  under `-W error`. It also passed, 361 assertions, on the stock `arcgispro-py3` environment of
+  Windows, each at 365 assertions. The workflow in `.github/workflows/ci.yml` runs it on Windows and
+  Ubuntu for every push. An earlier version, at 361 assertions, also passed on the stock `arcgispro-py3` environment of
   ArcGIS Pro (Python 3.13.7) and on two conda clones of it, with and without `PYTHONNOUSERSITE=1`.
-- Branch coverage is 100 percent only with the two hosts combined: 1605 statements and 378
-  branches, measured as the lines missed by both runs, one run per host. No line is missed by both.
-  Each host alone is 99 percent.
+- Branch coverage on Windows is 99 percent of 1630 statements and 382 branches. The two missed lines
+  are the POSIX branch described next. Coverage on Linux was not measured again for this version.
   `_deny_read`, the self-test helper that makes a folder unlistable, has an `icacls` branch for
-  Windows and a `chmod` branch for POSIX. Windows never runs the `chmod` lines (1487-1488) and Linux
-  never runs the `icacls` ones (1479-1486). Both hosts print the same assertion count, 361. The
-  Linux run used `coverage` 7.17.3 with its C extension, installed from PyPI into a fresh virtual
-  environment, because a stock server `python3` lacks the module.
+  Windows and a `chmod` branch for POSIX. Windows never runs the `chmod` lines and Linux
+  never runs the `icacls` ones.
 - The self-test writes temporary fixtures to the system temp folder, and runs `icacls` or `chmod`
   on its own temporary folder. It touches no other data. A scan writes nothing: an audit hook
   over `--json`, `--apply`, `--check-network` and `--diff` runs recorded no write open, no

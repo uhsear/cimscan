@@ -46,6 +46,10 @@ import xml.etree.ElementTree as ET
 # Document extensions walked when the target is a directory.
 DOCUMENT_EXTENSIONS = (".aprx", ".lyrx", ".mapx", ".pagx")
 
+# Packages that can hold any number of those documents. The walk reports each
+# one as UNSUPPORTED, because a folder of packages is not an empty folder.
+PACKAGE_EXTENSIONS = (".mpkx", ".ppkx", ".lpkx", ".sd")
+
 # Entries inside a zipped document that are worth parsing as CIM.
 CIM_PART_EXTENSIONS = (".xml", ".json")
 
@@ -58,6 +62,9 @@ NOT_CIM = {
             "document, so cimscan does not open it. To find a stale host in "
             ".sde files, use stalehost: https://github.com/uhsear/stalehost",
 }
+NOT_CIM.update((ext, "a package (%s) was not opened, so the data sources in it "
+                     "are not in this report. Extract it, then scan the "
+                     "extracted folder" % ext) for ext in PACKAGE_EXTENSIONS)
 
 # What a redacted secret is replaced with. This is what lands in the text
 # report, in --json and in --diff.
@@ -1209,7 +1216,7 @@ def find_documents(root, unreadable=None):
     found = []
     for folder, _dirs, files in os.walk(root, onerror=unreadable.append):
         for name in sorted(files):
-            if name.lower().endswith(DOCUMENT_EXTENSIONS):
+            if name.lower().endswith(DOCUMENT_EXTENSIONS + PACKAGE_EXTENSIONS):
                 found.append(os.path.join(folder, name))
     return sorted(found)
 
@@ -2586,6 +2593,19 @@ def self_test():
               and "stalehost" not in out,
               "a folder of .sde files exits 0 with the no-documents sentence "
               "(a documented limit)")
+        # ---- a package is reported, not walked past
+        packages = os.path.join(workdir, "packages")
+        os.makedirs(packages)
+        for leaf in ("a.mpkx", "b.ppkx", "c.lpkx", "D.SD"):
+            open(os.path.join(packages, leaf), "wb").close()
+        code, out = run([packages])
+        check(code == 1 and all(leaf in out for leaf in
+                                ("a.mpkx", "b.ppkx", "c.lpkx", "D.SD"))
+              and "4 document(s), 0 OK, 4 UNSUPPORTED" in out,
+              "a folder that holds only packages names each one and exits 1, "
+              "not a clean 0  <-- pinned defect")
+        check(out.count("was not opened") == 4 and "Extract it" in out,
+              "the note says that the package was not opened and what to do")
         check(not_cim_note(".sde") is None,
               "a file named exactly .sde is not recognised (a documented limit)")
 
